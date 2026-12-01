@@ -3017,8 +3017,9 @@ const REF_CATS={
   date:{'0th':[306],Exif:[36867,36868,37520,37521,37522,36880,36881,36882]},
   rights:{'0th':[315,33432,270]},
 };
-// 사진마다 달라야 하는 것(크기·방향·썸네일·MakerNote)은 복사하지 않음. GPS는 IFD째로 건드리지 않음
-const REF_SKIP={'0th':[256,257,258,259,262,273,274,277,278,279,282,283,284,296,513,514,531,34665,34853],Exif:[40962,40963,40965,37500]};
+// 사진마다 달라야 하는 것(크기·방향·썸네일·MakerNote)은 복사하지 않음. 크기·미리보기는 저장할 때 그 사진의 실제 값으로 새로 적음
+// 해상도 값(282/283/296)은 표시용 숫자라 기준을 따름. GPS는 IFD째로 건드리지 않음
+const REF_SKIP={'0th':[256,257,258,259,262,273,274,277,278,279,284,513,514,531,34665,34853],Exif:[40962,40963,40965,37500]};
 function refCat(ifd,t){
   t=+t; if((REF_SKIP[ifd]||[]).includes(t)) return null;
   for(const c in REF_CATS) if((REF_CATS[c][ifd]||[]).includes(t)) return c;
@@ -3113,12 +3114,21 @@ function exifUtcMs(ex,tzMin){
 }
 // 한 장 처리: 원본 바이트 + 편집 상태 -> 결과 바이트
 // size: 크기를 바꾼 경우의 실제 픽셀 크기. 이미 있는 크기 태그만 사실대로 고침(없던 태그를 새로 만들지 않음)
-function processImage(u8,item,clean,pix,size){
+// JPEG의 실제 픽셀 크기(SOF). 읽지 못하면 null
+function jpegDims(u8){
+  try{ const s=scanJpeg(u8).segs.find(x=>x.m>=0xC0&&x.m<=0xCF&&x.m!==0xC4&&x.m!==0xC8&&x.m!==0xCC&&x.e-x.s>=10);
+    return s?{w:u8[s.s+7]<<8|u8[s.s+8],h:u8[s.s+5]<<8|u8[s.s+6]}:null; }catch(e){ return null; }
+}
+// thumb: 이 사진으로 새로 만든 미리보기 JPEG(없으면 원래 것 유지)
+function processImage(u8,item,clean,pix,size,thumb){
   const ex=effectiveExif(item,clean);
-  if(size){
-    if(40962 in ex.Exif) ex.Exif[40962]=size.w; if(40963 in ex.Exif) ex.Exif[40963]=size.h;
-    if(256 in ex['0th']) ex['0th'][256]=size.w; if(257 in ex['0th']) ex['0th'][257]=size.h;
+  // 크기 태그는 언제나 실제 픽셀 크기로. 기준을 따른 사진은 없던 태그도 실제 값으로 채움
+  const dim=size||jpegDims(pix||u8);
+  if(dim){
+    if(40962 in ex.Exif||item.softFromRef) ex.Exif[40962]=dim.w; if(40963 in ex.Exif||item.softFromRef) ex.Exif[40963]=dim.h;
+    if(256 in ex['0th']) ex['0th'][256]=dim.w; if(257 in ex['0th']) ex['0th'][257]=dim.h;
   }
+  if(thumb){ ex.thumbnail=u82bin(thumb); ex['1st']={259:6,282:[72,1],283:[72,1],296:2}; }
   let tail;
   if(item.tail){
     const ms=exifUtcMs(ex,item.tail.tzMin);   // 촬영 일시가 없으면 기준 시각이 남지 않도록 꼬리 데이터를 붙이지 않음
@@ -3412,7 +3422,7 @@ function renderEditor(){
 const CAT_INFO={
   date:['촬영 일시','기준 시각을 첫 장에 넣고, 다음 장부터는 아래 간격만큼 뒤로 넣습니다'],
   gear:['촬영 장비','기기 고유 ID(ImageUniqueID)와 렌즈 사양 태그도 기준 사진 그대로 따라갑니다'],
-  rest:['촬영 설정 · 소프트웨어','여기 없는 나머지 태그(색 공간, 화이트밸런스, 측광 등)도 기준 사진 그대로 따라갑니다'],
+  rest:['촬영 설정 · 소프트웨어','여기 없는 나머지 태그(색 공간, 화이트밸런스, 측광, 해상도 등)도 기준 사진 그대로 따라갑니다. 사진 방향·실제 크기·내장 미리보기는 각 사진에 맞게 새로 적어요'],
   rights:['저작권 · 설명',''],
 };
 function catFieldset(cat){
@@ -3636,7 +3646,13 @@ async function exportItems(items){
         const p=await renderPixels(it.file,effectiveExif(it,state.clean)['0th'][274]||1,sig,longEdge);
         pix=p.pix; if(p.resized) size={w:p.w,h:p.h};
       }
-      const r=processImage(new Uint8Array(await it.file.arrayBuffer()),it,state.clean,pix,size);
+      // 내장 미리보기: 기준 사진에 있으면(또는 다시 그린 사진에 원래 있었으면) 이 사진으로 새로 만듦
+      const ref=state.base.ref, orient=effectiveExif(it,state.clean)['0th'][274]||1;
+      let thumb=null;
+      if((it.softFromRef&&ref&&ref.exif.thumbnail)||(pix&&it.exif.thumbnail)){
+        try{ thumb=(await renderPixels(it.file,orient,sig,160)).pix; if(thumb.length>60000) thumb=null; }catch(e){ thumb=null; }
+      }
+      const r=processImage(new Uint8Array(await it.file.arrayBuffer()),it,state.clean,pix,size,thumb);
       dropped+=r.dropped.length;
       let name=it.name, k=1; while(used.has(name.toLowerCase())) name=it.name.replace(/(\.[^.]+)?$/,`-${++k}$1`); used.add(name.toLowerCase());
       out.push({name,data:r.out,taken:fieldDate(it.fields.Date),mtime:fieldDate(it.fields.Date)});
